@@ -43,6 +43,26 @@ use crate::quantization::QuantizationTable;
 use crate::writer::ZIGZAG;
 use alloc::vec::Vec;
 
+#[cfg(any(
+    all(feature = "neon", target_arch = "aarch64"),
+    all(feature = "avx2", target_arch = "x86_64")
+))]
+mod batch;
+
+/// Only CPU selection can construct this token. A scalar encoder holds None.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchSearch(());
+
+impl BatchSearch {
+    pub(crate) fn for_cpu(_cpu: crate::simd::CpuFeatures) -> Option<Self> {
+        #[cfg(all(feature = "avx2", target_arch = "x86_64"))]
+        if _cpu.avx2() {
+            return Some(Self(()));
+        }
+        cfg!(all(feature = "neon", target_arch = "aarch64")).then_some(Self(()))
+    }
+}
+
 /// Options for rate-distortion optimized quantization
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RdoOptions {
@@ -122,6 +142,12 @@ impl Default for RdoOptions {
 /// Bit prices of the AC symbols of one Huffman table destination
 pub(crate) struct AcPrices {
     symbol: [f32; 256],
+    min_after_zero: [f32; 32],
+    #[cfg(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "avx2", target_arch = "x86_64")
+    ))]
+    packed: batch::Prices,
 }
 
 impl AcPrices {
@@ -138,7 +164,29 @@ impl AcPrices {
         for (s, price) in symbol.iter_mut().enumerate() {
             *price = table.get_for_value(s as u8).0 as f32;
         }
-        AcPrices { symbol }
+        let mut prices = AcPrices {
+            symbol,
+            min_after_zero: [0.0; 32],
+            #[cfg(any(
+                all(feature = "neon", target_arch = "aarch64"),
+                all(feature = "avx2", target_arch = "x86_64")
+            ))]
+            packed: batch::Prices::EMPTY,
+        };
+        // Every longer positive run adds ZRLs to one of runs 1..=16.
+        for size in 0..32 {
+            prices.min_after_zero[size] = (1..=16)
+                .map(|run| prices.nonzero(run, size as u8))
+                .fold(f32::INFINITY, f32::min);
+        }
+        #[cfg(any(
+            all(feature = "neon", target_arch = "aarch64"),
+            all(feature = "avx2", target_arch = "x86_64")
+        ))]
+        {
+            prices.packed = batch::Prices::new(&prices);
+        }
+        prices
     }
 
     #[inline]
@@ -306,69 +354,6 @@ fn size_of(level: i32) -> u8 {
     (32 - level.leading_zeros()) as u8
 }
 
-/// Quantize one block of DCT coefficients (natural order, scaled like the
-/// quantization table) into zigzag-ordered levels.
-///
-/// Candidates per position are the rounded level and one below it (never a
-/// restore of a level that rounds to zero: anything above half a step already
-/// rounds to a level, so there is nothing to bring back).
-pub(crate) fn rdoq_block(
-    coefficients: &AlignedBlock,
-    table: &QuantizationTable,
-    prices: &AcPrices,
-    options: &RdoOptions,
-    weights: &[f32; 64],
-    lambda_scale: f32,
-    final_ac: Option<&mut [u32; 257]>,
-) -> AlignedBlock {
-    let dc = table.quantize(coefficients.data[0], 0);
-    if table.all_ac_round_to_zero(&coefficients.data) {
-        if let Some(freq) = final_ac {
-            freq[0] += 1;
-        }
-        return dc_only_block(dc);
-    }
-    rdoq_with_coefficients(
-        |z| coefficients.data[z] as f32,
-        dc,
-        table,
-        prices,
-        options,
-        weights,
-        lambda_scale,
-        final_ac,
-    )
-}
-
-/// Quantize Q2 coefficients while keeping the writer's table in JPEG units.
-pub(crate) fn rdoq_block_precise(
-    coefficients: &[i32; 64],
-    table: &QuantizationTable,
-    prices: &AcPrices,
-    options: &RdoOptions,
-    weights: &[f32; 64],
-    lambda_scale: f32,
-    final_ac: Option<&mut [u32; 257]>,
-) -> AlignedBlock {
-    let dc = table.quantize_precise(coefficients[0], 0);
-    if table.all_precise_ac_round_to_zero(coefficients) {
-        if let Some(freq) = final_ac {
-            freq[0] += 1;
-        }
-        return dc_only_block(dc);
-    }
-    rdoq_with_coefficients(
-        |z| coefficients[z] as f32 * 0.25,
-        dc,
-        table,
-        prices,
-        options,
-        weights,
-        lambda_scale,
-        final_ac,
-    )
-}
-
 #[inline]
 fn dc_only_block(dc: i16) -> AlignedBlock {
     let mut block = AlignedBlock::default();
@@ -376,38 +361,186 @@ fn dc_only_block(dc: i16) -> AlignedBlock {
     block
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rdoq_with_coefficients(
-    coefficient: impl Fn(usize) -> f32,
-    dc: i16,
-    table: &QuantizationTable,
-    prices: &AcPrices,
-    options: &RdoOptions,
-    weights: &[f32; 64],
-    lambda_scale: f32,
+/// Each SIMD lane prepares one block. Prefix sums run in zigzag order within
+/// each lane, so every addition rounds exactly as in the single-block search.
+pub(crate) const LANES: usize = 4;
+
+// Rounding allowance for the predecessor bound, derived in search().
+const PREFIX_BOUND_SCALE: f32 = 1.0 - 2.0 * f32::EPSILON;
+
+/// Scratch space shared by the batches of one component. Each lane has
+/// its own rate multiplier and independent path through the trellis.
+pub(crate) struct Trellis<'a> {
+    table: &'a QuantizationTable,
+    prices: &'a AcPrices,
+    weights: &'a [f32; 64],
+    lambda: f32,
+    nonnegative_weights: bool,
+    dc: [i16; LANES],
+    ideal: [[f32; LANES]; 64],
+    prefix: [[f32; LANES]; 64],
+    nonzero: [u64; LANES],
+    #[cfg(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "avx2", target_arch = "x86_64")
+    ))]
+    simd: batch::Scratch,
+}
+
+impl<'a> Trellis<'a> {
+    pub(crate) fn new(
+        table: &'a QuantizationTable,
+        prices: &'a AcPrices,
+        weights: &'a [f32; 64],
+        lambda: f32,
+    ) -> Self {
+        Self {
+            table,
+            prices,
+            weights,
+            lambda,
+            nonnegative_weights: weights.iter().all(|&w| w >= 0.0),
+            dc: [0; LANES],
+            ideal: [[0.0; LANES]; 64],
+            prefix: [[0.0; LANES]; 64],
+            nonzero: [0; LANES],
+            #[cfg(any(
+                all(feature = "neon", target_arch = "aarch64"),
+                all(feature = "avx2", target_arch = "x86_64")
+            ))]
+            simd: batch::Scratch::new(),
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, blocks: &[AlignedBlock]) {
+        debug_assert!((1..=LANES).contains(&blocks.len()));
+        for (dc, block) in self.dc.iter_mut().zip(blocks) {
+            *dc = self.table.quantize(block.data[0], 0);
+        }
+        if blocks
+            .iter()
+            .all(|b| self.table.all_ac_round_to_zero(&b.data))
+        {
+            self.nonzero = [0; LANES];
+            return;
+        }
+        self.prepare_ac(blocks, |b, z| b.data[z] as f32);
+    }
+
+    /// Q2 coefficients use the same steps as the original JPEG samples.
+    pub(crate) fn prepare_precise(&mut self, blocks: &[[i32; 64]]) {
+        debug_assert!((1..=LANES).contains(&blocks.len()));
+        for (dc, block) in self.dc.iter_mut().zip(blocks) {
+            *dc = self.table.quantize_precise(block[0], 0);
+        }
+        if blocks
+            .iter()
+            .all(|b| self.table.all_precise_ac_round_to_zero(b))
+        {
+            self.nonzero = [0; LANES];
+            return;
+        }
+        self.prepare_ac(blocks, |b, z| b[z] as f32 * 0.25);
+    }
+
+    #[inline]
+    fn prepare_ac<T>(&mut self, blocks: &[T], coefficient: impl Fn(&T, usize) -> f32) {
+        // Repeat the first input in unused lanes of a short final batch.
+        // Only the real lanes are searched and counted.
+        let inputs: [&T; LANES] = core::array::from_fn(|i| blocks.get(i).unwrap_or(&blocks[0]));
+        // Keep the shared inputs outside the lane loop so the compiler
+        // can broadcast each weight and update all four prefixes together.
+        let table = self.table;
+        let weights = self.weights;
+        let mut sum = [0.0; LANES];
+        let mut halves = [[0u32; LANES]; 2];
+        let mut mask = [0u32; LANES];
+        for (k, &z) in ZIGZAG.iter().enumerate().skip(1) {
+            let z = usize::from(z) & 63;
+            let step = table.step(z);
+            let weight = weights[k];
+            for lane in 0..LANES {
+                let x = coefficient(inputs[lane], z) / step;
+                self.ideal[k][lane] = x;
+                sum[lane] += weight * x * x;
+                self.prefix[k][lane] = sum[lane];
+                // Same test as (abs(x) + 0.5) as i32 != 0. Keep the mask
+                // lanes 32 bits wide to match the floating-point lanes.
+                mask[lane] |= u32::from(x.abs() + 0.5 >= 1.0) << (k & 31);
+            }
+            if k & 31 == 31 {
+                halves[k / 32] = mask;
+                mask = [0; LANES];
+            }
+        }
+        self.nonzero =
+            core::array::from_fn(|i| u64::from(halves[0][i]) | (u64::from(halves[1][i]) << 32));
+    }
+
+    /// Search dense groups together. Defer traceback to the caller's lane
+    /// loop, which knows which blocks contribute to the final AC histogram.
+    #[inline]
+    pub(crate) fn search_batch(
+        &mut self,
+        _kernel: Option<BatchSearch>,
+        len: usize,
+        scale: impl Fn(usize) -> f32,
+    ) -> impl Fn(usize, Option<&mut [u32; 257]>) -> AlignedBlock {
+        #[cfg(any(
+            all(feature = "neon", target_arch = "aarch64"),
+            all(feature = "avx2", target_arch = "x86_64")
+        ))]
+        let vectorized = _kernel.is_some_and(|kernel| batch::search(kernel, self, len, &scale));
+        move |lane, counts| {
+            debug_assert!(lane < len);
+            #[cfg(any(
+                all(feature = "neon", target_arch = "aarch64"),
+                all(feature = "avx2", target_arch = "x86_64")
+            ))]
+            if vectorized {
+                return self.simd.trace(lane, self.dc[lane], counts);
+            }
+            self.quantize(lane, scale(lane), counts)
+        }
+    }
+
+    #[inline]
+    fn quantize(
+        &self,
+        lane: usize,
+        lambda_scale: f32,
+        final_ac: Option<&mut [u32; 257]>,
+    ) -> AlignedBlock {
+        if self.nonzero[lane] == 0 {
+            if let Some(freq) = final_ac {
+                freq[0] += 1;
+            }
+            return dc_only_block(self.dc[lane]);
+        }
+        search(self, lane, self.lambda * lambda_scale, final_ac)
+    }
+}
+
+/// Choose between zero, the rounded magnitude and one below it.
+/// A level rounding to zero never opens a state.
+fn search(
+    trellis: &Trellis<'_>,
+    lane: usize,
+    lambda: f32,
     final_ac: Option<&mut [u32; 257]>,
 ) -> AlignedBlock {
-    let lambda = options.lambda * lambda_scale;
+    let prices = trellis.prices;
+    let weights = trellis.weights;
+    let prefix = &trellis.prefix;
+    let dc = trellis.dc[lane];
 
-    // Ideal (unrounded) levels; DC is coded by the plain quantizer. Divide in
-    // natural order so the loop vectorizes, then gather into zigzag order.
-    let mut natural = [0f32; 64];
-    for (z, v) in natural.iter_mut().enumerate().skip(1) {
-        *v = coefficient(z) / table.step(z);
-    }
-    let mut ideal = [0f32; 64];
-    for (k, &z) in ZIGZAG.iter().enumerate().skip(1) {
-        ideal[k] = natural[z as usize];
-    }
-
-    // prefix[k] = weighted squared error of zeroing positions 1..=k, and the
-    // positions whose rounded level is nonzero (the only ones that open a state)
-    let mut prefix = [0f32; 64];
-    let mut nonzero = 0u64;
-    for k in 1..64 {
-        prefix[k] = prefix[k - 1] + weights[k] * ideal[k] * ideal[k];
-        nonzero |= u64::from((ideal[k].abs() + 0.5) as i32 != 0) << k;
-    }
+    // For nonnegative costs we can bound all older paths together. Preserve
+    // the original tail-only comparisons for out-of-range RDO settings.
+    let use_cost_bound = lambda.is_finite()
+        && lambda >= 0.0
+        && prefix[63][lane].is_finite()
+        && trellis.nonnegative_weights;
+    let bound_lambda = if use_cost_bound { lambda } else { 0.0 };
 
     // A completed state never changes. Keep its prefix, cost and traceback
     // beside its position; `from` indexes the predecessor state.
@@ -419,6 +552,7 @@ fn rdoq_with_coefficients(
         level: i16,
         prefix: f32,
         cost: f32,
+        max_saving: f32,
     }
     let mut reachable = [State {
         position: 0,
@@ -426,14 +560,16 @@ fn rdoq_with_coefficients(
         level: 0,
         prefix: 0.0,
         cost: 0.0,
+        max_saving: 0.0,
     }; 64];
     let mut reachable_len = 1;
+    let mut max_saving = 0.0f32;
 
-    let mut remaining = nonzero;
+    let mut remaining = trellis.nonzero[lane];
     while remaining != 0 {
         let k = remaining.trailing_zeros() as usize;
         remaining &= remaining - 1;
-        let x = ideal[k];
+        let x = trellis.ideal[k][lane];
         let ax = x.abs();
         let rounded = (ax + 0.5) as i32;
         // Within one size category the rate and future state are identical,
@@ -442,9 +578,37 @@ fn rdoq_with_coefficients(
         let size = size_of(rounded);
         let d = ax - rounded as f32;
         let distortion = weights[k] * d * d;
-        let zeros = prefix[k - 1];
-        let mut best = f32::INFINITY;
-        let mut best_from = 0;
+        let zeros = prefix[k - 1][lane];
+
+        // With zero cost Z and predecessor prefix P and cost C, the path
+        // starts at C + (Z - P). Bound this for all remaining predecessors
+        // by Z - max(P - C), including the initial state's saving of zero.
+        // Both Z - P and any positive P - C are at most Z. Reserve 2 eps
+        // for rounding those differences and the scaling itself (each at
+        // most 0.5 eps * Z, with subnormal differences exact). The actual
+        // cost below retains its original order of operations.
+        let low = if use_cost_bound {
+            zeros * PREFIX_BOUND_SCALE
+        } else {
+            zeros
+        };
+        let path_cost = |p: &State, distortion, size| {
+            let run = k - usize::from(p.position) - 1;
+            p.cost + (zeros - p.prefix) + distortion + lambda * prices.nonzero(run, size)
+        };
+
+        // Price the newest state first, as in the reverse scan. Every
+        // remaining predecessor must skip at least one coefficient.
+        let mut predecessors = &reachable[..reachable_len];
+        let newest = if use_cost_bound {
+            predecessors.split_off_last()
+        } else {
+            None
+        };
+        let initial = |d, size| newest.map_or(f32::INFINITY, |p| path_cost(p, d, size));
+        let min_rate = bound_lambda * prices.min_after_zero[usize::from(size)];
+        let mut best = initial(distortion, size);
+        let mut best_from = reachable_len - 1;
         let mut l = rounded;
         if rounded >= 2 && (rounded as u32).is_power_of_two() {
             // Both candidates in one pass over the predecessors. The lower level
@@ -454,30 +618,25 @@ fn rdoq_with_coefficients(
             let lower_size = size - 1;
             let dl = ax - lower as f32;
             let lower_distortion = weights[k] * dl * dl;
-            let mut lower_best = f32::INFINITY;
-            let mut lower_from = 0;
-            for (i, predecessor) in reachable[..reachable_len].iter().enumerate().rev() {
-                let tail = zeros - predecessor.prefix;
-                let keep_rounded = tail + distortion < best;
-                let keep_lower = tail + lower_distortion < best.min(lower_best);
+            let lower_min_rate = bound_lambda * prices.min_after_zero[usize::from(lower_size)];
+            let mut lower_best = initial(lower_distortion, lower_size);
+            let mut lower_from = best_from;
+            for (i, predecessor) in predecessors.iter().enumerate().rev() {
+                let bound = low - predecessor.max_saving;
+                let keep_rounded = bound + distortion + min_rate < best;
+                let keep_lower = bound + lower_distortion + lower_min_rate < best.min(lower_best);
                 if !keep_rounded && !keep_lower {
-                    // Every earlier predecessor zeroes at least this much; no cheaper path remains.
                     break;
                 }
-                let run = k - usize::from(predecessor.position) - 1;
                 if keep_rounded {
-                    let cost =
-                        predecessor.cost + tail + distortion + lambda * prices.nonzero(run, size);
+                    let cost = path_cost(predecessor, distortion, size);
                     if cost < best {
                         best = cost;
                         best_from = i;
                     }
                 }
                 if keep_lower {
-                    let cost = predecessor.cost
-                        + tail
-                        + lower_distortion
-                        + lambda * prices.nonzero(run, lower_size);
+                    let cost = path_cost(predecessor, lower_distortion, lower_size);
                     if cost < lower_best {
                         lower_best = cost;
                         lower_from = i;
@@ -490,27 +649,30 @@ fn rdoq_with_coefficients(
                 l = lower;
             }
         } else {
-            for (i, predecessor) in reachable[..reachable_len].iter().enumerate().rev() {
-                let tail = zeros - predecessor.prefix;
-                if tail + distortion >= best {
-                    // Every earlier predecessor zeroes at least this much; no cheaper path remains.
+            for (i, predecessor) in predecessors.iter().enumerate().rev() {
+                let bound = low - predecessor.max_saving;
+                if bound + distortion + min_rate >= best {
                     break;
                 }
-                let run = k - usize::from(predecessor.position) - 1;
-                let cost =
-                    predecessor.cost + tail + distortion + lambda * prices.nonzero(run, size);
+                let cost = path_cost(predecessor, distortion, size);
                 if cost < best {
                     best = cost;
                     best_from = i;
                 }
             }
         }
+        max_saving = if use_cost_bound {
+            max_saving.max(prefix[k][lane] - best)
+        } else {
+            prefix[k][lane]
+        };
         reachable[reachable_len] = State {
             position: k as u8,
             from: best_from as u8,
             level: (if x < 0.0 { -l } else { l }) as i16,
-            prefix: prefix[k],
+            prefix: prefix[k][lane],
             cost: best,
+            max_saving,
         };
         reachable_len += 1;
     }
@@ -522,7 +684,7 @@ fn rdoq_with_coefficients(
         if state.cost == f32::INFINITY {
             continue;
         }
-        let tail = prefix[63] - state.prefix;
+        let tail = prefix[63][lane] - state.prefix;
         let eob = if state.position < 63 {
             lambda * prices.eob()
         } else {
@@ -535,9 +697,26 @@ fn rdoq_with_coefficients(
         }
     }
 
-    let mut out = AlignedBlock::default();
-    out.data[0] = dc;
-    let mut i = end;
+    traceback(dc, end, final_ac, |i| {
+        let state = reachable[i];
+        (
+            usize::from(state.position),
+            state.level,
+            usize::from(state.from),
+        )
+    })
+}
+
+/// Each step supplies the zigzag position, emitted level and predecessor.
+/// The scalar search indexes compact states, SIMD indexes positions directly.
+#[inline]
+fn traceback(
+    dc: i16,
+    mut i: usize,
+    final_ac: Option<&mut [u32; 257]>,
+    step: impl Fn(usize) -> (usize, i16, usize),
+) -> AlignedBlock {
+    let mut out = dc_only_block(dc);
     if let Some(freq) = final_ac {
         // Count each selected nonzero's run after finding its predecessor.
         // Histogram additions commute, so traceback can visit them backwards.
@@ -545,9 +724,7 @@ fn rdoq_with_coefficients(
         let mut next = 64;
         let mut next_size = 0;
         while i > 0 {
-            let state = reachable[i];
-            let k = usize::from(state.position);
-            let value = state.level;
+            let (k, value, from) = step(i);
             out.data[k] = value;
             if value != 0 {
                 if next < 64 {
@@ -560,7 +737,7 @@ fn rdoq_with_coefficients(
                 next = k;
                 next_size = size_of(i32::from(value.unsigned_abs() & 0x7fff)) as usize;
             }
-            i = usize::from(state.from);
+            i = from;
         }
         if next < 64 {
             let run = next - 1;
@@ -572,9 +749,9 @@ fn rdoq_with_coefficients(
         return out;
     }
     while i > 0 {
-        let state = reachable[i];
-        out.data[usize::from(state.position)] = state.level;
-        i = usize::from(state.from);
+        let (k, value, from) = step(i);
+        out.data[k] = value;
+        i = from;
     }
     out
 }
@@ -582,6 +759,238 @@ fn rdoq_with_coefficients(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{QuantizationTableType, StepTuning};
+
+    // Try both levels and every predecessor, keeping whole paths so the
+    // oracle is independent of pruning, candidate masks and traceback.
+    fn exhaustive_ac(
+        x: &[f32; 64],
+        weights: &[f32; 64],
+        prices: &AcPrices,
+        lambda: f32,
+    ) -> [i16; 64] {
+        let mut prefix = [0.0; 64];
+        let mut costs = [f32::INFINITY; 64];
+        let mut paths = [[0; 64]; 64];
+        costs[0] = 0.0;
+        for k in 1..64 {
+            prefix[k] = prefix[k - 1] + weights[k] * x[k] * x[k];
+            let rounded = (x[k].abs() + 0.5) as i32;
+            for level in ((rounded - 1).max(1)..=rounded).rev() {
+                let d = x[k].abs() - level as f32;
+                let distortion = weights[k] * d * d;
+                for j in (0..k).rev() {
+                    let tail = prefix[k - 1] - prefix[j];
+                    let bits = prices.nonzero(k - j - 1, size_of(level));
+                    let cost = costs[j] + tail + distortion + lambda * bits;
+                    if cost < costs[k] {
+                        costs[k] = cost;
+                        paths[k] = paths[j];
+                        paths[k][k] = (if x[k] < 0.0 { -level } else { level }) as i16;
+                    }
+                }
+            }
+        }
+        let mut best = f32::INFINITY;
+        let mut end = 0;
+        for k in 0..64 {
+            let eob = if k == 63 { 0.0 } else { lambda * prices.eob() };
+            let cost = costs[k] + (prefix[63] - prefix[k]) + eob;
+            if cost < best {
+                best = cost;
+                end = k;
+            }
+        }
+        paths[end]
+    }
+
+    #[test]
+    fn pruned_trellis_matches_exhaustive_ac() {
+        let kernel = BatchSearch::for_cpu(crate::simd::CpuFeatures::detect());
+        let table = QuantizationTable::new_with_quality_tuned(
+            &QuantizationTableType::Default,
+            100,
+            true,
+            &StepTuning::PLAIN,
+        );
+        let mut seed = 0xa971_51e3u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for pattern in 0..3 {
+            let mut freq = [1; 257];
+            match pattern {
+                0 => freq[..16].fill(1000),
+                1 => freq[0xf0] = 10000,
+                _ => freq[..256].fill_with(|| random() % 1000),
+            }
+            let prices = AcPrices::from_frequencies(&freq);
+            for case in 0..64 {
+                let mut x = [0.0; 64];
+                let mut weights = [1.0; 64];
+                if case == 0 {
+                    // With lambda 0.025 and pattern 0, omitting the rounding
+                    // margin loses a winning path after the large first AC.
+                    x[1] = 1023.0;
+                    x[2] = -0.9375;
+                    x[14] = 0.875;
+                    x[15] = -0.5625;
+                    x[20] = -0.90625;
+                } else {
+                    for k in 1..64 {
+                        x[k] = match case % 4 {
+                            0 => (random() % 11) as f32 * 0.5 - 2.5,
+                            1 if random() % 8 != 0 => 0.0,
+                            _ => (random() % 513) as f32 / 32.0 - 8.0,
+                        };
+                        if case % 2 != 0 {
+                            weights[k] = (random() % 4096) as f32 / 1024.0;
+                        }
+                    }
+                }
+                let mut block = [0; 64];
+                for (k, &z) in ZIGZAG.iter().enumerate() {
+                    block[usize::from(z)] = (x[k] * 32.0) as i32;
+                }
+                for lambda in [0.0, 0.025, 0.05, 0.125, 0.5, 4.0] {
+                    let mut trellis = Trellis::new(&table, &prices, &weights, lambda);
+                    trellis.prepare_precise(&[block; LANES]);
+                    let scalar = trellis.quantize(0, 1.0, None);
+                    let actual = trellis.search_batch(kernel, LANES, |_| 1.0)(0, None);
+                    assert_eq!(actual.data, scalar.data);
+                    assert_eq!(
+                        actual.data,
+                        exhaustive_ac(&x, &weights, &prices, lambda),
+                        "pattern={pattern} case={case} lambda={lambda}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trellis_lanes_match_independent_search_across_batches() {
+        let kernel = BatchSearch::for_cpu(crate::simd::CpuFeatures::detect());
+        let table = QuantizationTable::new_with_quality_tuned(
+            &QuantizationTableType::Default,
+            75,
+            true,
+            &StepTuning::PLAIN,
+        );
+        let prices = AcPrices::from_frequencies(&[1; 257]);
+        let weights = distortion_weights(&table, &RdoOptions::default(), 1.0, true);
+        let mut trellis = Trellis::new(&table, &prices, &weights, 0.05);
+        let mut blocks = [AlignedBlock::default(); LANES];
+        for (lane, block) in blocks.iter_mut().enumerate() {
+            block.data[0] = 128 * (lane as i16 + 1);
+        }
+        // One DC-only lane, both sides of the mask split, a final nonzero
+        // without EOB and a dense block. Rotate them through short batches.
+        for (lane, k) in [(1, 31), (1, 63), (2, 1), (2, 32)] {
+            let z = usize::from(ZIGZAG[k]);
+            blocks[lane].data[z] = -3 * table.step(z) as i16;
+        }
+        for z in 1..64 {
+            blocks[3].data[z] = (z as i16 % 9 - 4) * table.step(z) as i16;
+        }
+        for len in [4, 3, 2, 1, 1, 4] {
+            let precise = blocks.map(|block| block.data.map(|c| i32::from(c) * 4 + 1));
+            for q2 in [false, true] {
+                if q2 {
+                    trellis.prepare_precise(&precise[..len]);
+                } else {
+                    trellis.prepare(&blocks[..len]);
+                }
+                let scales = [0.5, 1.0, 1.5, 2.0];
+                let quantize = trellis.search_batch(kernel, len, |i| scales[..len][i]);
+                for lane in 0..len {
+                    let scale = scales[lane];
+                    let x = ZIGZAG.map(|z| {
+                        let z = usize::from(z);
+                        let c = if q2 {
+                            precise[lane][z] as f32 * 0.25
+                        } else {
+                            blocks[lane].data[z] as f32
+                        };
+                        c / table.step(z)
+                    });
+                    let mut expected = exhaustive_ac(&x, &weights, &prices, 0.05 * scale);
+                    expected[0] = if q2 {
+                        table.quantize_precise(precise[lane][0], 0)
+                    } else {
+                        table.quantize(blocks[lane].data[0], 0)
+                    };
+                    let mut counts = [0; 257];
+                    let actual = quantize(lane, Some(&mut counts));
+                    assert_eq!(actual.data, expected, "len={len} lane={lane} q2={q2}");
+                    assert_eq!(counts[0], u32::from(expected[63] == 0));
+                }
+            }
+            blocks.rotate_left(1);
+        }
+    }
+
+    #[cfg(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "avx2", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn four_block_search_matches_scalar_levels_and_histograms() {
+        let table = QuantizationTable::new_with_quality_tuned(
+            &QuantizationTableType::Default,
+            100,
+            true,
+            &StepTuning::PLAIN,
+        );
+        let mut freq = [1; 257];
+        freq[..16].fill(1000);
+        let prices = AcPrices::from_frequencies(&freq);
+        let weights = [1.0; 64];
+        let search = BatchSearch::for_cpu(crate::simd::CpuFeatures::detect());
+        let Some(kernel) = search else {
+            return;
+        };
+        let mut t = Trellis::new(&table, &prices, &weights, 0.125);
+        let scales = [0.0, 0.2, 1.0, 8.0];
+        // Half steps exercise ties. A long gap tests ZRLs. Each lane
+        // has different missing positions, signs and category changes.
+        let mut blocks = [[0i32; 64]; LANES];
+        for round in 0..16 {
+            for (lane, block) in blocks.iter_mut().enumerate() {
+                for (k, &z) in ZIGZAG.iter().enumerate() {
+                    let v = (k + lane * 5 + round) % 11;
+                    block[z as usize] = if (7..40).contains(&k) && round % 2 == 0 {
+                        0
+                    } else {
+                        [0, 16, -16, 48, -48, 64, -96, 112, -240, 256, 32736][v]
+                    };
+                }
+            }
+            if round == 15 {
+                // A DC-only lane beside the largest table size, including
+                // its power-of-two boundary and both coefficient signs.
+                blocks[0].fill(0);
+                blocks[2][1] = 32767 * 32;
+                blocks[3][1] = -16384 * 32;
+            }
+            t.prepare_precise(&blocks);
+            assert!(batch::search(kernel, &mut t, LANES, |i| scales[i]));
+            for (lane, scale) in scales.into_iter().enumerate() {
+                let mut scalar_counts = [0; 257];
+                let mut simd_counts = [0; 257];
+                let expected = t.quantize(lane, scale, Some(&mut scalar_counts));
+                let actual = t.simd.trace(lane, t.dc[lane], Some(&mut simd_counts));
+                assert_eq!(actual.data, expected.data, "round={round} lane={lane}");
+                assert_eq!(simd_counts, scalar_counts);
+            }
+        }
+        assert!(!batch::search(kernel, &mut t, LANES, |_| -1.0));
+        assert!(!batch::search(kernel, &mut t, LANES, |_| f32::NAN));
+        blocks[2][1] = 32768 * 32;
+        t.prepare_precise(&blocks);
+        assert!(!batch::search(kernel, &mut t, LANES, |_| 1.0));
+    }
 
     #[test]
     fn aq_median_ignores_flat_background() {
