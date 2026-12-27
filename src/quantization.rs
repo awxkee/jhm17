@@ -334,7 +334,9 @@ impl QuantizationTable {
     /// Whether the RDO candidate search has no nonzero AC level to visit.
     /// Steps are positive multiples of eight, so integer half-step tests match
     /// `(abs(coefficient) / step + 0.5) as i32 == 0` exactly.
-    #[inline]
+    // Keep these fixed-size scans separate from the outer batch loop so
+    // LLVM can vectorize them while retaining the early exit.
+    #[inline(never)]
     pub(crate) fn all_ac_round_to_zero(&self, coefficients: &[i16; 64]) -> bool {
         coefficients[1..]
             .iter()
@@ -342,7 +344,7 @@ impl QuantizationTable {
             .all(|(&value, step)| value.unsigned_abs() < step.get() / 2)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(crate) fn all_precise_ac_round_to_zero(&self, coefficients: &[i32; 64]) -> bool {
         coefficients[1..]
             .iter()

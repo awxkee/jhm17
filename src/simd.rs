@@ -46,8 +46,22 @@ pub(crate) struct CpuFeatures {
     sse41: bool,
 }
 
+// Count only this test thread's probes, even when other tests encode concurrently.
+#[cfg(all(test, feature = "polish"))]
+std::thread_local! {
+    static DETECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl CpuFeatures {
+    #[cfg(all(test, feature = "polish"))]
+    pub(crate) fn detection_count() -> usize {
+        DETECTIONS.get()
+    }
+
     pub(crate) fn detect() -> Self {
+        #[cfg(all(test, feature = "polish"))]
+        DETECTIONS.set(DETECTIONS.get() + 1);
+
         // NEON is baseline on AArch64 and needs no runtime probe.
         Self {
             #[cfg(all(feature = "avx2", any(target_arch = "x86", target_arch = "x86_64")))]

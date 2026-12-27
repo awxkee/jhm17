@@ -5,7 +5,8 @@ use crate::marker::{Marker, SOFType};
 use crate::progressive::{self, ProgressiveMode};
 use crate::quantization::{Deadzone, QuantizationTable, QuantizationTableType, StepTuning};
 use crate::rdo::{
-    AcPrices, RdoOptions, aq_lambda_scales, block_activity, distortion_weights, rdoq_block,
+    AcPrices, LANES as RDO_LANES, RdoOptions, Trellis, aq_lambda_scales, block_activity,
+    distortion_weights,
 };
 use crate::writer::{JfifWrite, JfifWriter, ZIGZAG};
 use crate::{EncodingError, PixelDensity};
@@ -1693,23 +1694,29 @@ impl<W: JfifWrite> Encoder<W> {
                 };
                 let source = core::mem::take(&mut raw[i]);
                 output[i].reserve(source.len());
-                for (b, block) in source.into_iter().enumerate() {
-                    let coded = self.sampling_factor.supports_interleaved()
-                        || (b / grids[i].padded_cols < grids[i].rows
-                            && b % grids[i].padded_cols < grids[i].cols);
-                    let counts = final_ac
-                        .as_deref_mut()
-                        .filter(|_| coded)
-                        .map(|f| &mut f[component.ac_huffman_table as usize]);
-                    output[i].push(crate::rdo::rdoq_block_precise(
-                        &block,
-                        table,
-                        &prices[component.ac_huffman_table as usize],
-                        &rdo,
-                        &weights,
-                        scales.as_ref().map_or(1.0, |s| s[b]),
-                        counts,
-                    ));
+                let mut trellis = Trellis::new(
+                    table,
+                    &prices[component.ac_huffman_table as usize],
+                    &weights,
+                    rdo.lambda,
+                );
+                for (group, chunk) in source.chunks(RDO_LANES).enumerate() {
+                    trellis.prepare_precise(chunk);
+                    let quantize =
+                        trellis.search_batch(self.functions.batch_search, chunk.len(), |lane| {
+                            scales.as_ref().map_or(1.0, |s| s[group * RDO_LANES + lane])
+                        });
+                    for lane in 0..chunk.len() {
+                        let b = group * RDO_LANES + lane;
+                        let coded = self.sampling_factor.supports_interleaved()
+                            || (b / grids[i].padded_cols < grids[i].rows
+                                && b % grids[i].padded_cols < grids[i].cols);
+                        let counts = final_ac
+                            .as_deref_mut()
+                            .filter(|_| coded)
+                            .map(|f| &mut f[component.ac_huffman_table as usize]);
+                        output[i].push(quantize(lane, counts));
+                    }
                 }
             }
         }
@@ -1791,16 +1798,26 @@ impl<W: JfifWrite> Encoder<W> {
                 None
             };
 
-            for (b, block) in blocks[i].iter_mut().enumerate() {
-                let scale = lambda_scales.as_ref().map_or(1.0, |s| s[b]);
-                let coded = self.sampling_factor.supports_interleaved()
-                    || (b / grids[i].padded_cols < grids[i].rows
-                        && b % grids[i].padded_cols < grids[i].cols);
-                let counts = final_ac
-                    .as_deref_mut()
-                    .filter(|_| coded)
-                    .map(|f| &mut f[component.ac_huffman_table as usize]);
-                *block = rdoq_block(block, table, prices, rdo, &weights, scale, counts);
+            let mut trellis = Trellis::new(table, prices, &weights, rdo.lambda);
+            for (group, chunk) in blocks[i].chunks_mut(RDO_LANES).enumerate() {
+                trellis.prepare(chunk);
+                let quantize =
+                    trellis.search_batch(self.functions.batch_search, chunk.len(), |lane| {
+                        lambda_scales
+                            .as_ref()
+                            .map_or(1.0, |s| s[group * RDO_LANES + lane])
+                    });
+                for (lane, block) in chunk.iter_mut().enumerate() {
+                    let b = group * RDO_LANES + lane;
+                    let coded = self.sampling_factor.supports_interleaved()
+                        || (b / grids[i].padded_cols < grids[i].rows
+                            && b % grids[i].padded_cols < grids[i].cols);
+                    let counts = final_ac
+                        .as_deref_mut()
+                        .filter(|_| coded)
+                        .map(|f| &mut f[component.ac_huffman_table as usize]);
+                    *block = quantize(lane, counts);
+                }
             }
         }
     }
@@ -2253,6 +2270,7 @@ type EncodeRgb<W> = fn(Encoder<W>, &[u8], u16, u16) -> Result<(), EncodingError>
 struct EncoderFunctions<W: JfifWrite> {
     fdct: fn(&mut AlignedBlock),
     fdct_precise: fn(&AlignedBlock) -> [i32; 64],
+    batch_search: Option<crate::rdo::BatchSearch>,
     float_dct: Transforms,
     #[cfg(feature = "polish")]
     islow: crate::idct::Islow,
@@ -2265,7 +2283,10 @@ struct EncoderFunctions<W: JfifWrite> {
 impl<W: JfifWrite> EncoderFunctions<W> {
     fn new() -> Self {
         let cpu = crate::simd::CpuFeatures::detect();
-        let functions = Self::scalar(Transforms::for_cpu(cpu));
+        let functions = Self {
+            batch_search: crate::rdo::BatchSearch::for_cpu(cpu),
+            ..Self::scalar(Transforms::for_cpu(cpu))
+        };
         #[cfg(feature = "polish")]
         let functions = Self {
             islow: crate::idct::islow_for_cpu(cpu),
@@ -2304,6 +2325,7 @@ impl<W: JfifWrite> EncoderFunctions<W> {
         Self {
             fdct: crate::fdct::fdct,
             fdct_precise: crate::fdct::fdct_precise,
+            batch_search: None,
             float_dct,
             #[cfg(feature = "polish")]
             islow: crate::idct::islow_scalar,
